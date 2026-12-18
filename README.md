@@ -3,6 +3,8 @@
 Native Linux **GUI**, **CLI**, and **AFCC-compatible local HTTP/SSE API** for the **Arturia AudioFuse 16Rig**, written in Rust.
 
 > Unofficial community project — not affiliated with or endorsed by Arturia. Starts **read-only by default**; use write mode at your own risk.
+>
+> 📖 **Full feature guide & API reference**: see [MANUAL.md](MANUAL.md).
 
 ---
 
