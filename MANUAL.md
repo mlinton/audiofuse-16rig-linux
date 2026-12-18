@@ -53,6 +53,7 @@ Release binaries are placed at `target/release/af16rig-gui` and `target/release/
    - Rapid fader/knob drags are coalesced in the background worker thread and held smoothly on screen for 1 second while hardware catches up.
 4. **Intentionally Locked / Excluded Controls**:
    - **Never touched**: Production/factory memory (Block 4) and DFU firmware update interfaces.
+   - **Firmware updates**: Flashing firmware is intentionally not supported. The 16Rig updates two MCUs (XMOS main DSP + STM32 UI) over USB DFU (`1c75:af20` interface 3), where an imperfect flash sequence risks bricking the unit. Use Arturia's official updater on Windows or macOS for firmware updates.
    - **Read-only / disabled on live hardware**: Unproven `CueSelectionL`/`R` writes (params 93/94), `TrimPhones`, `ImmersiveChannelDestination`, and routing destinations `60`/`61`.
 
 ---

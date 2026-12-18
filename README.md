@@ -48,6 +48,10 @@ sudo udevadm trigger --subsystem-match=usb --attr-match=idVendor=1c75 --attr-mat
 - **Localhost-only HTTP API**: rejects non-loopback `Host` headers, blocks cross-origin `PUT`/`POST`, and refuses `--allow-writes` on non-loopback bind addresses.
 - **Never touches DFU or Production memory** (Block 4).
 
+## Firmware Updates
+
+**Firmware flashing is intentionally not implemented.** The AudioFuse 16Rig uses a two-MCU USB DFU update flow (XMOS DSP + STM32 UI on `1c75:af20` interface 3), where timing or handoff bugs carry a risk of bricking hardware. Please use Arturia's official AudioFuse Control Center on Windows or macOS for firmware updates.
+
 ---
 
 ## Prerequisites
