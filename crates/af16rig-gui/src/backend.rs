@@ -11,6 +11,8 @@ use af16rig_proto::{
 use af16rig_sys::alsa::{AlsaBackend, AlsaSnapshot, ClockSource, LinuxAlsaBackend, MockAlsaBackend};
 use af16rig_sys::routing;
 
+use crate::applog;
+
 pub enum AnyTransport {
     Live(NusbTransport),
     Mock(FakeTransport),
@@ -36,7 +38,6 @@ pub enum BackendCmd {
     SetParam { name: String, index: u16, value: f32 },
     SetLink { name: String, pair: u16, on: bool },
     SetString { name: String, value: String },
-    Route { dest: String, source: String },
     Routes(Vec<(String, String)>),
     LoadPreset(u16),
     SavePreset(u16),
@@ -57,6 +58,10 @@ pub struct SharedState {
     pub snapshot: Option<DeviceSnapshot>,
     pub meters: Option<VuMeters>,
     pub alsa: Option<AlsaSnapshot>,
+    /// When each bit of the rig's MidiActivity was last seen set.
+    pub midi_seen: [Option<Instant>; 16],
+    /// Only the tray icon is showing, so there is no need to read quickly.
+    pub window_closed: bool,
 }
 
 impl Default for SharedState {
@@ -71,6 +76,8 @@ impl Default for SharedState {
             snapshot: None,
             meters: None,
             alsa: None,
+            midi_seen: [None; 16],
+            window_closed: false,
         }
     }
 }
@@ -104,15 +111,26 @@ impl BackendHandle {
             let mut last_alsa = Instant::now() - Duration::from_secs(10);
             let mut last_connect_try = Instant::now() - Duration::from_secs(10);
 
+            let mut need_snap = false;
+            let mut changed: Vec<(String, u16, f32, Instant)> = Vec::new();
+            let mut turn = 0u32;
+
             loop {
                 // 1. Drain and coalesce queued commands (preserving order around discrete commands)
-                let mut need_snap = false;
                 let mut need_alsa = false;
                 let mut pending = Vec::new();
                 while let Ok(cmd) = rx.try_recv() {
                     pending.push(cmd);
                 }
                 for cmd in coalesce_commands(pending) {
+                    // A drag sends many values: log where it ended.
+                    if let BackendCmd::SetParam { name, index, value } = &cmd {
+                        changed.retain(|(n, i, ..)| (n, i) != (name, index));
+                        changed.push((name.clone(), *index, *value, Instant::now()));
+                    } else if !matches!(cmd, BackendCmd::RefreshNow) {
+                        log_changes(&mut changed, Duration::ZERO);
+                        applog::info(format!("Asked for: {cmd:?}"));
+                    }
                     match cmd {
                         BackendCmd::SwitchMode { mock: new_mock } => {
                             mock = new_mock;
@@ -191,27 +209,31 @@ impl BackendHandle {
                             }
                         }
                         other => {
-                            if let Some(r) = rig.as_ref() {
-                                match apply_usb_cmd(r, other, mock) {
-                                    Ok(WriteOutcome::Info(msg)) => {
-                                        set_msg(&state_bg, msg, false);
-                                        need_snap = true;
-                                    }
-                                    Ok(WriteOutcome::Warn(msg)) => {
-                                        set_msg(&state_bg, msg, true);
-                                        need_snap = true;
-                                    }
-                                    Ok(WriteOutcome::Silent) => {
-                                        need_snap = true;
-                                    }
-                                    Err(e) => set_msg(&state_bg, e, true),
+                            let is_param = matches!(other, BackendCmd::SetParam { .. });
+                            let result = match rig.as_ref() {
+                                Some(r) => apply_usb_cmd(r, other, mock),
+                                None => Err("Not connected to the 16Rig".into()),
+                            };
+                            if is_param && !matches!(result, Ok(WriteOutcome::Silent)) {
+                                changed.pop(); // refused, so nothing changed
+                            }
+                            match result {
+                                Ok(WriteOutcome::Info(msg)) => {
+                                    set_msg(&state_bg, msg, false);
+                                    need_snap = true;
                                 }
-                            } else {
-                                set_msg(&state_bg, "Not connected to AF16Rig", true);
+                                Ok(WriteOutcome::Warn(msg)) => {
+                                    set_msg(&state_bg, msg, true);
+                                    need_snap = true;
+                                }
+                                Ok(WriteOutcome::Silent) => {}
+                                Err(e) => set_msg(&state_bg, e, true),
                             }
                         }
                     }
                 }
+
+                log_changes(&mut changed, Duration::from_secs(1));
 
                 // 2. Connect if needed
                 if rig.is_none() && last_connect_try.elapsed() >= Duration::from_secs(2) {
@@ -226,16 +248,10 @@ impl BackendHandle {
                             let mut r = Rig::new(t);
                             r.set_allow_writes(allow_writes);
                             rig = Some(r);
-                            let mut s = state_bg.lock().unwrap();
-                            s.connected = true;
-                            s.usb_error = None;
+                            set_usb(&state_bg, true, None);
                             need_snap = true;
                         }
-                        Err(e) => {
-                            let mut s = state_bg.lock().unwrap();
-                            s.connected = false;
-                            s.usb_error = Some(e.to_string());
-                        }
+                        Err(e) => set_usb(&state_bg, false, Some(e.to_string())),
                     }
                 }
 
@@ -247,31 +263,47 @@ impl BackendHandle {
                         }
                         Err(ProtoError::Disconnected) => {
                             rig = None;
-                            let mut s = state_bg.lock().unwrap();
-                            s.connected = false;
-                            s.usb_error = Some("Device disconnected".into());
+                            set_usb(&state_bg, false, Some("Device disconnected".into()));
                         }
-                        Err(_) => {}
+                        Err(e) => applog::error(format!("Reading meters: {e}")),
+                    }
+                }
+                // Between snapshots, read one block per turn so knobs turned on the rig move smoothly here:
+                // Globals holds the speaker level, Volatiles the mutes and MIDI lights, State the mixer.
+                turn = turn.wrapping_add(1);
+                if let Some(r) = rig.as_ref() {
+                    let block = [Block::Globals, Block::Volatiles, Block::Globals, Block::State][turn as usize % 4];
+                    match r.read_bank(block) {
+                        Ok(data) => {
+                            let mut guard = state_bg.lock().unwrap();
+                            let s = &mut *guard;
+                            if let Some(snap) = &mut s.snapshot {
+                                snap.set_bank(block, data);
+                                let bits = if mock { 1 << (turn / 90 % 5) | 1 << (8 + turn / 60 % 3) } else { snap.get("MidiActivity", 0).unwrap_or(0.0) as u16 };
+                                if block == Block::Volatiles {
+                                    for bit in (0..16).filter(|b| bits & 1 << b != 0) {
+                                        s.midi_seen[bit] = Some(Instant::now());
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => applog::error(format!("Reading {block:?}: {e}")),
                     }
                 }
                 if let Some(r) = rig.as_ref() {
-                    if need_snap || last_snap.elapsed() >= Duration::from_millis(500) {
+                    if need_snap || last_snap.elapsed() >= Duration::from_secs(1) {
+                        need_snap = false;
                         last_snap = Instant::now();
                         match r.snapshot() {
                             Ok(snap) => {
-                                let mut s = state_bg.lock().unwrap();
-                                s.snapshot = Some(snap);
-                                s.usb_error = None;
+                                state_bg.lock().unwrap().snapshot = Some(snap);
+                                set_usb(&state_bg, true, None);
                             }
                             Err(ProtoError::Disconnected) => {
                                 rig = None;
-                                let mut s = state_bg.lock().unwrap();
-                                s.connected = false;
-                                s.usb_error = Some("Device disconnected".into());
+                                set_usb(&state_bg, false, Some("Device disconnected".into()));
                             }
-                            Err(e) => {
-                                state_bg.lock().unwrap().usb_error = Some(e.to_string());
-                            }
+                            Err(e) => set_usb(&state_bg, true, Some(e.to_string())),
                         }
                     }
                 }
@@ -286,12 +318,14 @@ impl BackendHandle {
                             s.alsa_error = None;
                         }
                         Err(e) => {
+                            applog::error(format!("Audio status: {e}"));
                             state_bg.lock().unwrap().alsa_error = Some(e.to_string());
                         }
                     }
                 }
 
-                thread::sleep(Duration::from_millis(45));
+                let closed = state_bg.lock().unwrap().window_closed;
+                thread::sleep(Duration::from_millis(if closed { 250 } else { 8 }));
             }
         });
 
@@ -304,7 +338,37 @@ impl BackendHandle {
 }
 
 fn set_msg(state: &Arc<Mutex<SharedState>>, msg: impl Into<String>, is_err: bool) {
-    state.lock().unwrap().last_message = Some((msg.into(), is_err));
+    let msg = msg.into();
+    if is_err {
+        applog::error(&msg);
+    }
+    state.lock().unwrap().last_message = Some((msg, is_err));
+}
+
+/// Logs, and forgets, the changes that have not moved for `quiet`.
+fn log_changes(changed: &mut Vec<(String, u16, f32, Instant)>, quiet: Duration) {
+    changed.retain(|(name, index, value, at)| {
+        let settled = at.elapsed() >= quiet;
+        if settled {
+            applog::info(format!("Changed: {name}[{index}] = {value}"));
+        }
+        !settled
+    });
+}
+
+/// Logs the connection only when it changes, since it is retried every two seconds.
+fn set_usb(state: &Arc<Mutex<SharedState>>, connected: bool, err: Option<String>) {
+    let mut s = state.lock().unwrap();
+    if s.usb_error != err {
+        if let Some(e) = &err {
+            applog::error(format!("USB: {e}"));
+        }
+    }
+    if s.connected != connected && connected {
+        applog::info(if s.mock { "Demo started" } else { "Connected to the 16Rig" });
+    }
+    s.connected = connected;
+    s.usb_error = err;
 }
 
 enum WriteOutcome {
@@ -428,13 +492,19 @@ fn apply_usb_cmd(
             let actual = rig.set(&name, index, value).map_err(|e| e.to_string())?;
             if spec.encode(actual).ok() != Some(want_raw) {
                 return Ok(WriteOutcome::Warn(format!(
-                    "{name}[{index}]: device returned {actual} (requested {value}) — pending or refused"
+                    "{name}[{index}]: the 16Rig kept {actual} instead of {value}"
                 )));
             }
             Ok(WriteOutcome::Silent)
         }
         BackendCmd::SetLink { name, pair, on } => {
             rig.set_link(&name, pair, on).map_err(|e| e.to_string())?;
+            // The rig accepts a link it cannot keep, and drops it a moment later.
+            thread::sleep(Duration::from_millis(60));
+            if rig.link(&name, pair).map_err(|e| e.to_string())? != on {
+                let (a, what) = if name == "OutputLink" { (pair * 2 + 3, "outputs") } else { (pair * 2 + 1, "inputs") };
+                return Ok(WriteOutcome::Warn(format!("The 16Rig refused to {} {what} {a} and {}", if on { "link" } else { "unlink" }, a + 1)));
+            }
             Ok(WriteOutcome::Silent)
         }
         BackendCmd::SetString { name, value } => {
@@ -442,16 +512,6 @@ fn apply_usb_cmd(
             rig.write_string(spec.block, spec.param_id, &value)
                 .map_err(|e| e.to_string())?;
             Ok(WriteOutcome::Info(format!("Updated {name} = {value:?}")))
-        }
-        BackendCmd::Route { dest, source } => {
-            if let Some(warn) = apply_route_item(rig, &dest, &source, mock)? {
-                return Ok(WriteOutcome::Warn(warn));
-            }
-            Ok(WriteOutcome::Info(format!(
-                "Routed {} <- {}",
-                routing::display_label(&dest),
-                source
-            )))
         }
         BackendCmd::Routes(routes) => {
             for (dest, source) in &routes {

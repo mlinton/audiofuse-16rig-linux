@@ -1,27 +1,38 @@
 //! AudioFuse 16Rig Linux Control Center (`af16rig-gui`) — Native `egui`/`eframe` desktop app.
 
+mod applog;
 mod backend;
 mod icon;
+mod monitor;
+mod names;
+mod noise;
 mod theme;
+mod tray;
 mod views;
 mod widgets;
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
-use egui::{Color32, RichText, TopBottomPanel, Vec2};
+use egui::{RichText, TopBottomPanel, Vec2};
 
 use crate::backend::{BackendCmd, BackendHandle};
+use crate::monitor::Monitor;
+use crate::names::Rename;
+use crate::noise::Noise;
 use crate::theme::{
-    ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED, BG_PANEL, TEXT_DIM, TEXT_PRIMARY,
+    ACCENT_AMBER, ACCENT_GREEN, ACCENT_RED, BG_ROOT, CREAM, TEXT_DIM, TEXT_PRIMARY,
     TEXT_SECONDARY,
 };
 use crate::views::io::IoViewState;
 use crate::views::matrix::MatrixViewState;
+use crate::views::midi::MidiViewState;
 use crate::views::mixer::MixerViewState;
-use crate::views::settings::SettingsViewState;
 use crate::views::PendingConfirm;
+use crate::tray::{Request, Tray};
 use crate::widgets::toggle_pill;
 
 #[derive(Parser, Debug)]
@@ -60,171 +71,159 @@ struct Af16RigApp {
     mixer_state: MixerViewState,
     io_state: IoViewState,
     matrix_state: MatrixViewState,
-    settings_state: SettingsViewState,
+    midi_state: MidiViewState,
+    noise: Noise,
     pending_confirm: Option<PendingConfirm>,
+    rename: Option<Rename>,
+    monitor: Monitor,
+    show_log: bool,
+    errors_seen: usize,
+    tray: Tray,
 }
 
 impl Af16RigApp {
-    fn new(cc: &eframe::CreationContext<'_>, args: Args) -> Self {
-        theme::apply_theme(&cc.egui_ctx);
+    fn new(args: &Args, tray: Tray) -> Self {
         let backend = BackendHandle::spawn(args.mock, args.allow_writes, args.card);
         Self {
+            monitor: Monitor::spawn(backend.state.clone()),
+            rename: None,
+            show_log: false,
+            errors_seen: 0,
+            tray,
             backend,
             tab: Tab::Mixer,
             mixer_state: MixerViewState::default(),
             io_state: IoViewState::default(),
             matrix_state: MatrixViewState::default(),
-            settings_state: SettingsViewState::default(),
+            midi_state: MidiViewState::default(),
+            noise: Noise::default(),
             pending_confirm: None,
         }
     }
 }
 
-impl eframe::App for Af16RigApp {
+/// The app outlives its window, which the tray icon can close and reopen.
+struct Shared(Rc<RefCell<Af16RigApp>>);
+
+impl eframe::App for Shared {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Keep meters animating smoothly at ~25 FPS
-        ctx.request_repaint_after(Duration::from_millis(40));
+        self.0.borrow_mut().update(ctx);
+    }
+}
+
+impl Af16RigApp {
+    fn window_open(&mut self, ctx: Option<egui::Context>) {
+        self.backend.state.lock().unwrap().window_closed = ctx.is_none();
+        if ctx.is_none() {
+            self.noise.set(0);
+        }
+        *self.tray.window.lock().unwrap() = ctx;
+        self.pending_confirm = None;
+        self.rename = None;
+    }
+
+    fn update(&mut self, ctx: &egui::Context) {
+        let metering = matches!(self.tab, Tab::Mixer | Tab::Io | Tab::Immersive);
+        ctx.request_repaint_after(Duration::from_millis(if metering { 16 } else { 50 }));
 
         let shared = self.backend.state.lock().unwrap().clone();
         let writes = shared.allow_writes;
 
         // Top Control Bar
         TopBottomPanel::top("top_toolbar")
-            .frame(egui::Frame::NONE.fill(BG_PANEL).inner_margin(egui::Margin::symmetric(12, 8)))
+            .frame(egui::Frame::NONE.fill(BG_ROOT).inner_margin(egui::Margin::symmetric(14, 10)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("AUDIOFUSE 16RIG")
-                            .size(15.0)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.label(RichText::new("LINUX").size(11.0).strong().color(ACCENT_BLUE));
-                    ui.separator();
-
-                    // Connection badge (painted dot avoids missing-glyph boxes in default font)
-                    let (badge, col) = if shared.mock {
-                        ("MOCK DEMO", ACCENT_AMBER)
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(RichText::new("16Rig").font(theme::bold(22.0)));
+                    let (state, color) = if shared.mock {
+                        ("Demo: a simulated 16Rig", ACCENT_AMBER)
                     } else if shared.connected {
-                        ("USB CONNECTED", ACCENT_GREEN)
+                        ("Connected over USB", ACCENT_GREEN)
                     } else {
-                        ("USB OFFLINE", ACCENT_RED)
+                        ("Not connected", ACCENT_RED)
                     };
-                    let (dot_rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
-                    ui.painter().circle_filled(dot_rect.center(), 4.0, col);
-                    ui.label(RichText::new(badge).size(11.5).strong().color(col));
+                    let (dot, r) = ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 5.0, color);
+                    r.on_hover_text(state);
 
-                    // Active ALSA clock & rate pill
-                    if let Some(a) = &shared.alsa {
-                        let hz = a
-                            .streams
-                            .get("playback")
-                            .and_then(|s| s.hz)
-                            .map(|h| format!("{} kHz", h as f32 / 1000.0))
-                            .unwrap_or_else(|| "-".into());
-                        ui.separator();
-                        ui.label(
-                            RichText::new(format!(
-                                "CLK: {} | {}",
-                                a.clock.to_string().to_uppercase(),
-                                hz
-                            ))
-                            .monospace()
-                            .size(11.5)
-                            .color(TEXT_SECONDARY),
-                        );
+                    for (t, label, w) in [
+                        (Tab::Mixer, "Mixer", 62.0),
+                        (Tab::Io, "Inputs and outputs", 136.0),
+                        (Tab::Matrix, "Routing", 74.0),
+                        (Tab::Midi, "MIDI", 56.0),
+                        (Tab::Immersive, "Immersive", 88.0),
+                        (Tab::Settings, "Presets and settings", 144.0),
+                    ] {
+                        if toggle_pill(ui, label, self.tab == t, CREAM, Vec2::new(w, 34.0), true).clicked() {
+                            self.tab = t;
+                        }
                     }
 
-                    // Active Preset badge
-                    if let Some(snap) = &shared.snapshot {
-                        let slot = snap.get("CurrentPreset", 0).unwrap_or(0.0).round() as u16;
-                        let pname = if (1..=8).contains(&slot) {
-                            snap.string(&format!("PresetName{slot}")).unwrap_or_default()
-                        } else {
-                            String::new()
-                        };
-                        ui.separator();
-                        ui.label(
-                            RichText::new(format!("PRESET {slot}: {pname}"))
-                                .size(11.5)
-                                .color(TEXT_PRIMARY),
-                        );
-                    }
-
-                    // Right-aligned controls
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Read-only / Live-writes safety toggle
-                        let rw_lbl = if writes { "WRITES: ON" } else { "READ-ONLY" };
-                        if toggle_pill(
-                            ui,
-                            rw_lbl,
-                            writes,
-                            if shared.mock { ACCENT_AMBER } else { ACCENT_RED },
-                            Vec2::new(88.0, 22.0),
-                            true,
-                        )
-                        .clicked()
-                        {
+                        let (label, hint) = if writes {
+                            ("Changes on", "Changes go straight to the 16Rig. Click to lock.")
+                        } else {
+                            ("Read-only", "Nothing can be changed. Click to allow changes.")
+                        };
+                        let color = if shared.mock { ACCENT_AMBER } else { ACCENT_RED };
+                        if toggle_pill(ui, label, writes, color, Vec2::new(94.0, 34.0), true).on_hover_text(hint).clicked() {
                             if writes {
                                 self.pending_confirm = None;
                             }
                             self.backend.send(BackendCmd::SetAllowWrites(!writes));
                         }
-
-                        // Live vs Mock switcher
-                        let mode_lbl = if shared.mock { "Switch Live" } else { "Mock Demo" };
-                        if ui.button(mode_lbl).clicked() {
+                        let mode = if shared.mock { "Go live" } else { "Demo" };
+                        if toggle_pill(ui, mode, false, CREAM, Vec2::new(62.0, 34.0), true).clicked() {
                             self.pending_confirm = None;
-                            self.settings_state.initialized_from_snap = false;
                             self.backend.send(BackendCmd::SwitchMode { mock: !shared.mock });
                         }
-
-                        if ui.button("Refresh").on_hover_text("Refresh snapshot now").clicked() {
+                        if toggle_pill(ui, "Refresh", false, CREAM, Vec2::new(66.0, 34.0), true).clicked() {
                             self.backend.send(BackendCmd::RefreshNow);
                         }
-                    });
-                });
-
-                ui.add_space(6.0);
-
-                // Main Navigation Tabs
-                ui.horizontal(|ui| {
-                    for (t, label) in [
-                        (Tab::Mixer, "MIXER"),
-                        (Tab::Io, "INPUTS & OUTPUTS"),
-                        (Tab::Matrix, "AUDIO MATRIX"),
-                        (Tab::Midi, "MIDI ROUTING"),
-                        (Tab::Immersive, "IMMERSIVE"),
-                        (Tab::Settings, "CLOCK & PRESETS"),
-                    ] {
-                        let selected = self.tab == t;
-                        if toggle_pill(ui, label, selected, ACCENT_BLUE, Vec2::new(134.0, 26.0), true)
-                            .clicked()
-                        {
-                            self.tab = t;
+                        ui.add_space(8.0);
+                        // The clock and preset go first when the window is narrow.
+                        if let Some(a) = shared.alsa.as_ref().filter(|_| ui.available_width() > 230.0) {
+                            let hz = a.streams.get("playback").and_then(|s| s.hz);
+                            let rate = hz.map_or("No audio".into(), |h| format!("{} kHz", h as f32 / 1000.0));
+                            ui.label(RichText::new(format!("{rate}, {} clock", a.clock)).color(TEXT_SECONDARY));
+                            ui.add_space(8.0);
                         }
-                    }
+                        if let Some(snap) = shared.snapshot.as_ref().filter(|_| ui.available_width() > 80.0) {
+                            let slot = snap.get("CurrentPreset", 0).unwrap_or(0.0).round() as u16;
+                            let name = snap.string(&format!("PresetName{slot}")).unwrap_or_default();
+                            let name = if slot == 0 { "Factory".into() } else if name.is_empty() { format!("Preset {slot}") } else { name };
+                            ui.label(RichText::new(name)).on_hover_text("Current preset");
+                        }
+                    });
                 });
             });
 
         // Bottom Status Bar
         TopBottomPanel::bottom("status_bar")
-            .frame(egui::Frame::NONE.fill(BG_PANEL).inner_margin(egui::Margin::symmetric(12, 4)))
+            .frame(egui::Frame::NONE.fill(BG_ROOT).inner_margin(egui::Margin::symmetric(14, 4)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    let unseen = applog::error_count() - self.errors_seen;
+                    let label = if unseen > 0 { format!("Log ({unseen} new)") } else { "Log".into() };
+                    if toggle_pill(ui, &label, unseen > 0, ACCENT_RED, Vec2::new(if unseen > 0 { 90.0 } else { 44.0 }, 20.0), true)
+                        .on_hover_text("Errors and changes, for troubleshooting")
+                        .clicked()
+                    {
+                        self.show_log = !self.show_log;
+                    }
                     if let Some((msg, is_err)) = &shared.last_message {
                         ui.label(
                             RichText::new(msg)
-                                .size(11.0)
+                                .size(13.0)
                                 .color(if *is_err { ACCENT_RED } else { ACCENT_GREEN }),
                         );
                     } else if let Some(err) = &shared.usb_error {
-                        ui.label(RichText::new(err).size(11.0).color(ACCENT_AMBER));
+                        ui.label(RichText::new(err).size(13.0).color(ACCENT_AMBER));
                     } else {
                         ui.label(
-                            RichText::new("Double-click any fader or knob to reset | Hold Shift for fine adjustment")
-                                .size(10.5)
+                            RichText::new("Double-click a fader to reset it, or a name to change it. Hold Shift for fine adjustment.")
+                                .size(13.0)
                                 .color(TEXT_DIM),
                         );
                     }
@@ -237,7 +236,7 @@ impl eframe::App for Af16RigApp {
                 if !shared.connected && self.tab != Tab::Settings {
                     theme::panel_frame().show(ui, |ui| {
                         ui.label(
-                            RichText::new("AudioFuse 16Rig USB Controller Unavailable")
+                            RichText::new("The 16Rig is not answering over USB")
                                 .size(15.0)
                                 .strong()
                                 .color(ACCENT_AMBER),
@@ -248,20 +247,19 @@ impl eframe::App for Af16RigApp {
                         ui.label(
                             RichText::new(
                                 "To grant non-root USB access to 1c75:af21 without interrupting ALSA audio:\n\
-                                 sudo install -m644 /opt/audiofuse/70-af16rig-control.rules /etc/udev/rules.d/ && sudo udevadm control --reload",
+                                 sudo install -m644 70-af16rig-control.rules /etc/udev/rules.d/ && sudo udevadm control --reload",
                             )
                             .monospace()
-                            .size(11.0)
+                            .size(13.0)
                             .color(TEXT_SECONDARY),
                         );
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            if ui.button("Launch Offline Mock Demo").clicked() {
+                            if ui.button("Open the demo").clicked() {
                                 self.pending_confirm = None;
-                                self.settings_state.initialized_from_snap = false;
                                 self.backend.send(BackendCmd::SwitchMode { mock: true });
                             }
-                            if ui.button("Open ALSA Clock & Settings").clicked() {
+                            if ui.button("Open the settings").clicked() {
                                 self.tab = Tab::Settings;
                             }
                         });
@@ -276,10 +274,13 @@ impl eframe::App for Af16RigApp {
                         views::mixer::show(
                             ui,
                             &mut self.mixer_state,
+                            // The demo has no speakers to test
+                            (!shared.mock).then_some(&self.noise),
                             snap,
                             shared.meters.as_ref(),
                             &self.backend,
                             writes,
+                            &mut self.rename,
                         );
                     } else {
                         ui.centered_and_justified(|ui| ui.spinner());
@@ -295,6 +296,7 @@ impl eframe::App for Af16RigApp {
                             &self.backend,
                             writes,
                             &mut self.pending_confirm,
+                            &mut self.rename,
                         );
                     } else {
                         ui.centered_and_justified(|ui| ui.spinner());
@@ -309,6 +311,7 @@ impl eframe::App for Af16RigApp {
                             &self.backend,
                             writes,
                             &mut self.pending_confirm,
+                            &mut self.rename,
                         );
                     } else {
                         ui.centered_and_justified(|ui| ui.spinner());
@@ -316,7 +319,7 @@ impl eframe::App for Af16RigApp {
                 }
                 Tab::Midi => {
                     if let Some(snap) = &shared.snapshot {
-                        views::midi::show(ui, snap, &self.backend, writes);
+                        views::midi::show(ui, &mut self.midi_state, snap, &self.backend, writes, &self.monitor, &shared.midi_seen);
                     } else {
                         ui.centered_and_justified(|ui| ui.spinner());
                     }
@@ -329,6 +332,7 @@ impl eframe::App for Af16RigApp {
                             shared.meters.as_ref(),
                             &self.backend,
                             writes,
+                            &mut self.rename,
                         );
                     } else {
                         ui.centered_and_justified(|ui| ui.spinner());
@@ -337,37 +341,82 @@ impl eframe::App for Af16RigApp {
                 Tab::Settings => {
                     views::settings::show(
                         ui,
-                        &mut self.settings_state,
                         shared.snapshot.as_ref(),
                         shared.alsa.as_ref(),
                         shared.alsa_error.as_deref(),
                         &self.backend,
                         writes,
                         &mut self.pending_confirm,
+                        &mut self.rename,
+                        &mut self.tray,
                     );
                 }
             }
         });
 
+        if let Some(r) = &mut self.rename {
+            let (mut save, mut close) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
+            egui::Modal::new("rename".into()).show(ctx, |ui| {
+                    ui.set_width(300.0);
+                    ui.label(theme::heading(&format!("Name for {}", r.what)));
+                    ui.add_space(6.0);
+                    let edit = ui.add(egui::TextEdit::singleline(&mut r.text).char_limit(11).desired_width(240.0));
+                    r.text.retain(|c| (' '..='~').contains(&c));
+                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if !enter {
+                        edit.request_focus();
+                    }
+                    let hint = if writes { "Up to 11 characters, saved on the 16Rig. Leave empty for the default." } else { "The app is read-only. Click Read-only at the top right first." };
+                    ui.label(RichText::new(hint).size(13.0).color(if writes { TEXT_SECONDARY } else { ACCENT_AMBER }));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        save = toggle_pill(ui, "Save", writes, ACCENT_AMBER, Vec2::new(76.0, 30.0), writes).clicked() || writes && enter;
+                        close |= toggle_pill(ui, "Cancel", false, CREAM, Vec2::new(76.0, 30.0), true).clicked();
+                    });
+                });
+            if save {
+                self.backend.send(BackendCmd::SetString { name: r.param.clone(), value: r.text.trim().into() });
+            }
+            if save || close {
+                self.rename = None;
+            }
+        }
+
+        if self.show_log {
+            self.errors_seen = applog::error_count();
+            let mut open = true;
+            egui::Window::new("Log").open(&mut open).default_size([900.0, 420.0]).show(ctx, |ui| {
+                let lines = applog::lines();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(applog::path().display().to_string()).size(13.0).color(TEXT_SECONDARY));
+                    if ui.button("Copy all").clicked() {
+                        ctx.copy_text(lines.iter().map(|l| l.1.as_str()).collect::<Vec<_>>().join("\n"));
+                    }
+                });
+                egui::ScrollArea::both().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
+                    for (is_error, line) in &lines {
+                        let color = if *is_error { ACCENT_RED } else { TEXT_PRIMARY };
+                        ui.add(egui::Label::new(RichText::new(line).size(13.0).color(color)).extend());
+                    }
+                });
+            });
+            self.show_log = open;
+        }
+
         // Confirmation Modal Dialog (48V, Preset Load/Save, ALSA Clock Switch)
         if let Some(confirm) = self.pending_confirm.clone() {
-            egui::Window::new(&confirm.title)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
+            egui::Modal::new("confirm".into()).show(ctx, |ui| {
                     ui.set_max_width(380.0);
+                    ui.label(theme::heading(&confirm.title));
+                    ui.add_space(6.0);
                     ui.label(RichText::new(&confirm.body).color(TEXT_PRIMARY));
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        if ui
-                            .button(RichText::new("Confirm").strong().color(Color32::WHITE))
-                            .clicked()
-                        {
+                        if toggle_pill(ui, "Confirm", true, ACCENT_AMBER, Vec2::new(84.0, 30.0), true).clicked() {
                             self.backend.send(confirm.command.clone());
                             self.pending_confirm = None;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if toggle_pill(ui, "Cancel", false, CREAM, Vec2::new(76.0, 30.0), true).clicked() {
                             self.pending_confirm = None;
                         }
                     });
@@ -378,18 +427,44 @@ impl eframe::App for Af16RigApp {
 
 fn main() -> eframe::Result<()> {
     let args = Args::parse();
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("AudioFuse 16Rig Control Center — Linux")
-            .with_app_id("af16rig-gui")
-            .with_icon(Arc::new(icon::app_icon()))
-            .with_inner_size([1340.0, 820.0])
-            .with_min_inner_size([960.0, 620.0]),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "AudioFuse 16Rig Control Center",
-        options,
-        Box::new(|cc| Ok(Box::new(Af16RigApp::new(cc, args)))),
-    )
+    applog::catch_panics();
+    applog::info(format!("Started version {}{}", env!("CARGO_PKG_VERSION"), if args.mock { ", demo" } else { "" }));
+    let (tray, requests) = Tray::new();
+    let app = Rc::new(RefCell::new(Af16RigApp::new(&args, tray)));
+    loop {
+        let options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_title("AudioFuse 16Rig")
+                .with_app_id("af16rig-gui")
+                .with_icon(Arc::new(icon::app_icon()))
+                .with_inner_size([1640.0, 900.0])
+                .with_min_inner_size([960.0, 620.0]),
+            ..Default::default()
+        };
+        let shared = app.clone();
+        let result = eframe::run_native(
+            "AudioFuse 16Rig",
+            options,
+            Box::new(move |cc| {
+                theme::apply_theme(&cc.egui_ctx);
+                applog::info("Window opened");
+                shared.borrow_mut().window_open(Some(cc.egui_ctx.clone()));
+                Ok(Box::new(Shared(shared)))
+            }),
+        );
+        app.borrow_mut().window_open(None);
+        if let Err(e) = result {
+            applog::error(format!("Window: {e}"));
+            return Err(e);
+        }
+        if !app.borrow().tray.shown() || requests.try_iter().any(|r| r == Request::Quit) {
+            break;
+        }
+        applog::info("Window closed, still running in the tray");
+        if requests.recv() != Ok(Request::Open) {
+            break;
+        }
+    }
+    applog::info("Closed");
+    Ok(())
 }

@@ -205,6 +205,11 @@ impl<T: Transport> Rig<T> {
 }
 
 impl DeviceSnapshot {
+    /// Replaces one block with newer data from `Rig::read_bank`.
+    pub fn set_bank(&mut self, block: Block, data: Vec<u8>) {
+        self.banks[block as usize] = data;
+    }
+
     pub fn bank(&self, block: Block) -> &[u8] {
         &self.banks[block as usize]
     }

@@ -73,26 +73,26 @@ pub fn app_icon() -> IconData {
                 let cov = (0.5 - box_d).clamp(0.0, 1.0);
                 // Subtle vertical studio panel gradient
                 let grad = (py / 128.0) * 14.0;
-                let base_r = (30.0 - grad * 0.6).clamp(16.0, 36.0) as u8;
-                let base_g = (34.0 - grad * 0.6).clamp(19.0, 40.0) as u8;
-                let base_b = (42.0 - grad * 0.5).clamp(24.0, 48.0) as u8;
+                let base_r = (52.0 - grad * 0.6) as u8;
+                let base_g = (49.0 - grad * 0.6) as u8;
+                let base_b = (45.0 - grad * 0.6) as u8;
                 blend(pix, base_r, base_g, base_b, cov);
 
                 // Crisp metallic rim
                 let rim = (1.8 - (box_d + 1.4).abs()).clamp(0.0, 1.0);
                 if rim > 0.0 {
-                    blend(pix, 82, 96, 118, rim * cov * 0.85);
+                    blend(pix, 119, 114, 106, rim * cov * 0.85);
                 }
             }
 
-            // 2. Top-bar accent strip (Arturia studio blue)
+            // 2. Top-bar accent strip (amber)
             let top_d = sd_rounded_box(px, py, 64.0, 21.0, 46.0, 4.0, 2.5);
             if top_d < 1.0 {
                 let cov = (0.5 - top_d).clamp(0.0, 1.0);
-                blend(pix, 56, 152, 236, cov);
+                blend(pix, 232, 163, 61, cov);
             }
 
-            // 3. Rotary monitor knob LED ring (track + active glowing cyan/blue arc)
+            // 3. Rotary monitor knob LED ring (track + amber arc)
             let dx = px - knob_cx;
             let dy = py - knob_cy;
             let dist = dx.hypot(dy);
@@ -107,9 +107,9 @@ pub fn app_icon() -> IconData {
                     // Active arc from bottom-left (2.26 rad) clockwise up to pointer_ang (-0.65 rad)
                     let active = ang >= 2.26 || ang <= pointer_ang;
                     if active {
-                        blend(pix, 56, 189, 248, cov);
+                        blend(pix, 232, 163, 61, cov);
                     } else {
-                        blend(pix, 55, 65, 81, cov);
+                        blend(pix, 21, 20, 18, cov);
                     }
                 }
             }
@@ -120,18 +120,18 @@ pub fn app_icon() -> IconData {
                 let cov = (0.5 - knob_d).clamp(0.0, 1.0);
                 // Soft top-left highlight for 3D hardware feel
                 let hl = ((1.0 - ((dx + 7.0).hypot(dy + 7.0) / 36.0)).clamp(0.0, 1.0)) * 28.0;
-                let kr = (44.0 + hl).min(90.0) as u8;
-                let kg = (49.0 + hl).min(96.0) as u8;
-                let kb = (58.0 + hl).min(108.0) as u8;
+                let kr = (205.0 + hl).min(235.0) as u8;
+                let kg = (199.0 + hl).min(230.0) as u8;
+                let kb = (185.0 + hl).min(218.0) as u8;
                 blend(pix, kr, kg, kb, cov);
 
                 // Inner bevel ring
                 let bev = (1.3 - (dist - (knob_r - 1.5)).abs()).clamp(0.0, 1.0);
                 if bev > 0.0 {
-                    blend(pix, 120, 134, 156, bev * cov * 0.7);
+                    blend(pix, 150, 144, 132, bev * cov * 0.7);
                 }
 
-                // Bright pointer line from center toward 2 o'clock
+                // Dark pointer line from center toward 2 o'clock
                 let ax = knob_cx + pointer_ang.cos() * 6.0;
                 let ay = knob_cy + pointer_ang.sin() * 6.0;
                 let bx = knob_cx + pointer_ang.cos() * (knob_r - 4.0);
@@ -139,7 +139,7 @@ pub fn app_icon() -> IconData {
                 let seg_d = sd_segment(px, py, ax, ay, bx, by) - 2.3;
                 if seg_d < 1.0 {
                     let scov = (0.5 - seg_d).clamp(0.0, 1.0);
-                    blend(pix, 245, 248, 255, scov * cov);
+                    blend(pix, 28, 27, 25, scov * cov);
                 }
             }
 
@@ -154,13 +154,13 @@ pub fn app_icon() -> IconData {
                     if sd < 1.0 {
                         let cov = (0.5 - sd).clamp(0.0, 1.0);
                         let (r, g, b) = if seg >= lit_count {
-                            (44, 51, 63) // unlit LED
+                            (21, 20, 18) // unlit LED
                         } else if seg == 6 {
-                            (239, 68, 68) // peak red
+                            (226, 87, 76) // peak red
                         } else if seg >= 4 {
-                            (245, 158, 11) // warm amber
+                            (232, 163, 61) // warm amber
                         } else {
-                            (34, 197, 94) // studio green
+                            (127, 176, 105) // studio green
                         };
                         blend(pix, r, g, b, cov);
                     }

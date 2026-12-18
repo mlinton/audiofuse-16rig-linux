@@ -28,7 +28,7 @@ sudo udevadm control --reload-rules
 sudo udevadm trigger --subsystem-match=usb --attr-match=idVendor=1c75 --attr-match=idProduct=af21
 ```
 
-If `af16rig-gui` opens without permission, it shows an inline setup banner with a one-click **Launch Offline Mock Demo** button.
+If `af16rig-gui` opens without permission, it shows an inline setup banner with an **Open the demo** button.
 
 ### 2.2 Build from Source
 ```bash
@@ -42,19 +42,21 @@ Release binaries are placed at `target/release/af16rig-gui` and `target/release/
 ## 3. Safety Model
 
 1. **Read-Only by Default**:
-   - `af16rig-gui` starts in `READ-ONLY` mode on live hardware. Click the **`READ-ONLY`** pill in the top-right corner to unlock writes (`WRITES: ON`).
+   - `af16rig-gui` starts read-only on live hardware. Click **`Read-only`** in the top-right corner to allow changes (`Changes on`).
    - `af16rig-cli` and `af16rig-cli serve` refuse all hardware writes unless you explicitly pass `--allow-writes`.
 2. **Confirmation Dialogs**:
-   - The GUI always prompts before enabling **`+48V` phantom power**, **Loading** or **Saving a Preset**, applying **bulk audio routes** (`Import & Apply` / `Fill ↓`), or **switching the ALSA clock source**.
-   - Switching between Live and Mock mode or re-locking to `READ-ONLY` automatically cancels any open confirmation dialog.
+   - The GUI always prompts before enabling **`+48V` phantom power**, **Loading** or **Saving a Preset**, applying **bulk audio routes** (loading a routing file, or filling outputs in order), or **switching the ALSA clock source**.
+   - Switching between Live and Mock mode or going back to read-only automatically cancels any open confirmation dialog.
 3. **Write Latency & Readback Verification**:
    - The 16Rig applies USB parameter changes asynchronously (typically within ~50–300 ms; `+48V` can take longer).
-   - Every write waits up to 300 ms for the device to confirm the new value. If the readback still differs, the GUI status bar and CLI/HTTP responses warn you (`pending or refused`).
+   - Every write waits up to 300 ms for the device to confirm the new value. If the readback still differs, the GUI status bar and CLI/HTTP responses warn you (for example `the 16Rig kept 0 instead of 1`).
    - Rapid fader/knob drags are coalesced in the background worker thread and held smoothly on screen for 1 second while hardware catches up.
-4. **Intentionally Locked / Excluded Controls**:
+4. **Intentionally Locked / Excluded Controls & Known Gaps**:
    - **Never touched**: Production/factory memory (Block 4) and DFU firmware update interfaces.
    - **Firmware updates**: Flashing firmware is intentionally not supported. The 16Rig updates two MCUs (XMOS main DSP + STM32 UI) over USB DFU (`1c75:af20` interface 3), where an imperfect flash sequence risks bricking the unit. Use Arturia's official updater on Windows or macOS for firmware updates.
-   - **Read-only / disabled on live hardware**: Unproven `CueSelectionL`/`R` writes (params 93/94), `TrimPhones`, `ImmersiveChannelDestination`, and routing destinations `60`/`61`.
+   - **Other AudioFuse models**: Only AudioFuse 16Rig is supported (Rev1/Rev2, Studio, and 8Pre use a different control protocol).
+   - **Read-only / disabled on live hardware**: Unproven `CueSelectionL`/`R` writes (params 93/94), `TrimPhones`, `ImmersiveChannelDestination`, and routing destinations `60`/`61` (suspected loopback 33/34).
+   - **Not yet implemented in GUI**: MIDI Mixer CC mapping (`MidiMixCtl*` is available via CLI `get`/`set` and HTTP `/raw/`), Arturia `.afcc` preset file import/export, Bonjour/mDNS LAN advertisement for the HTTP API, and distro packaging.
 
 ---
 
@@ -68,62 +70,56 @@ af16rig-gui --allow-writes # Start with writes unlocked on live hardware
 af16rig-gui --card 3       # Pin a specific ALSA audio card index
 ```
 
-### 4.1 Top Toolbar & Status Bar
-- **Connection Badge**:
-  - Green dot (`USB CONNECTED`) — live `1c75:af21` connected
-  - Amber dot (`MOCK DEMO`) — offline in-memory simulator
-  - Red dot (`USB OFFLINE`) — device unplugged or missing udev permission
-- **Clock & Rate Indicator**: Live ALSA clock source (`INTERNAL`, `ADAT`, `WORD`) and playback sample rate (e.g. `48 kHz`).
-- **Active Preset**: Displays the currently loaded preset slot and name.
-- **Right Controls**:
-  - **`Refresh`**: Forces an immediate USB + ALSA snapshot refresh.
-  - **`Mock Demo` / `Switch Live`**: Toggles between live hardware and offline simulator.
-  - **`READ-ONLY` / `WRITES: ON`**: Master write safety lock.
-- **Status Bar (bottom)**: Displays write confirmations, readback mismatch warnings, or interaction hints.
+### 4.1 Top Bar & Status Bar
+- **Dot beside the name**: green when connected over USB, amber in the demo, red when the 16Rig is not answering.
+- **Preset, sample rate and clock**: what the 16Rig is using now.
+- **`Refresh`** reads everything again. **`Demo` / `Go live`** switches between a simulated 16Rig and the real one.
+- **`Read-only` / `Changes on`**: nothing is sent to the 16Rig until you click this.
+- **`Log`** (bottom left): errors and changes, for troubleshooting. It turns red when there are new errors. The file is `~/.local/state/af16rig/af16rig.log`.
 
-### 4.2 Controls & Mouse Gestures
-- **Drag vertically** on any fader or rotary knob to adjust.
-- **Hold `Shift`** while dragging for fine adjustment.
-- **Double-click** any fader or knob to reset to its safe default (output gains safely reset to **`-30.0 dB`**, not `0 dB` full scale).
+### 4.2 Mouse Gestures
+- **Drag** a fader, knob or slider to adjust it. Hold **`Shift`** for fine adjustment.
+- **Double-click** a fader or knob to reset it. Output gains reset to **-30 dB**, not full scale.
+- **Double-click a name** to change it (up to 11 characters, saved on the 16Rig).
 
-### 4.3 Tab 1: MIXER
-- **Bus Selector**: Switch between **Main Mix**, **Cue Mix**, and **Aux 1–4** sends across all 64 mixer channels (Analog 1–16, ADAT 1–16, USB 1–32).
-- **Channel Strips**: Level fader (`-60` to `+12 dB`, `-inf` at bottom), Pan knob, Mute, Solo, and channel visibility.
-- **Masters & Monitor Section**:
-  - Main Mix, Cue Mix, and Aux 1–4 master levels and mutes.
-  - Monitor Speaker Level (`-90` to `0 dB`), **Mute**, **Dim**, **Mono**, and **Alt Speakers** (`A/B`).
-  - Live stereo **VU meters** with peak orange threshold synced from hardware.
+### 4.3 Mixer
+- **Main mix** or **Cue mix** for 64 channels, in four banks: Analog, ADAT, USB 1-16 and USB 17-32. `Aux sends` shows or hides the sends to Aux 1-4.
+- Stereo channels share one wide strip marked with linked rings and two meters. Meters fall smoothly and hold a peak line that fades out.
+- **Right side**: speaker volume, Mute, Dim, Mono, Alt, pink noise, and the Main, Cue and Aux 1-4 masters.
 
-### 4.4 Tab 2: INPUTS & OUTPUTS
-- **Front Combo Inputs 1–2**: Mic gain (`0–55 dB`), Combo Line gain, **`+48V`** phantom power (requires confirmation), **Phase invert**, **Inst/Line**, **HPF**, and **Force Rear**.
-- **Front Mini Inputs 3–4**: Mini Front Line gain (`0–12 dB`).
-- **Rear Line Inputs 1–16**: Gain (`0–12 dB`), stereo link pairs, phase, HPF, and consumer/pro mode.
-- **Analog Outputs (Line 3–10) & ADAT Outputs 1–16**: Output gain (`-60` to `0 dB`), stereo link pairs, and live metering.
+#### Pink noise for setting speaker levels
+Plays at **-20 dBFS RMS** on USB 1 and 2 of the 16Rig, and on no other sound card. It needs PipeWire with `pw-cat` and `pw-dump` (Debian/Ubuntu: `pipewire-bin`).
+1. Turn the speaker volume down. The speakers must be getting the main mix or USB 1 and 2, with the 16Rig's volume at 100% in the desktop's sound settings.
+2. Put a sound level meter (C-weighted, slow) where you listen.
+3. Choose **Left** and raise the speaker volume to your reference level. Choose **Right** and adjust that speaker's own trim until it reads the same.
+4. **Both** plays the same signal on each side. It should seem to come from exactly between the speakers.
 
-### 4.5 Tab 3: AUDIO MATRIX
-Routes any of **72 sources** (Analog 1–16, ADAT 1–16, USB 1–32, MainMix L/R, AuxSend 1–4, Cue L/R) or **`Off`** (`0xF0`, disconnected) to any of **60 output destinations**:
-- **Destination Groups**: Monitor (L/R), Phones (L/R), Line (3–10), ADAT 1 (1–8), ADAT 2 (9–16), USB (1–32).
-- **Quick Fill (`Fill ↓`)**: Sequentially maps consecutive sources down the remaining destinations in the active group (prompts for confirmation before writing).
-- **JSON Route Plans**:
-  - **Export Plan**: Saves the current 60-destination routing table to a JSON file.
-  - **Import & Apply**: Diffs a JSON plan against the live device and applies only changed routes after confirmation.
-- **Cue Mode Behavior**: Matching the 16Rig firmware, `CueL`/`CueR` overrides are shown only when `CueModeEnabled` is active. Live `CueSelectionL`/`R` writes remain disabled until hardware-verified.
+### 4.4 Inputs and Outputs
+- **Rear inputs 1-16**: gain with its meter, Pad, HPF, phase and stereo link. If the two sides of a pair differ, the button says which side is on, such as `HPF R only`.
+- **Front inputs 1-4**: mic and line gain, **48V** (asks first), instrument, Pad, HPF, phase and `Use rear`. Inputs 1-4 use either their front or their rear jack. The one not in use is dimmed.
+- The 16Rig does not link two inputs when one uses its front jack and the other its rear jack. On a linked pair, phase always inverts the left side.
+- **Outputs**: level, stereo link and meters for Line 3-10 and ADAT 1-16.
 
-### 4.6 Tab 4: MIDI ROUTING
-- **8×11 Routing Matrix**: Route any of 11 MIDI inputs (DIN 1, USB Computer 1–4, USB Host 1–5, Mixer Control) to 8 MIDI outputs (USB Device 1–4, USB Host 1, DIN 1–2, DIN Clock / Standalone Sync).
-- **Standalone Sync Safeguard**: Per 16Rig Manual §8.7.2, merging DIN and USB Host clocks on **DIN Clock** (output 7) is automatically rejected.
-- **Global MIDI Settings**: Preferred Mode (`Standalone` / `Hosted`), DIN Clock Mode (`4/24/48 PPQN`, `Korg`), USB Host Cable number, and live MIDI activity indicators.
+### 4.5 Routing
+Sources are on the left, outputs on the right, with a cable for every connection.
+- **Drag a name** across to connect both sides of a stereo pair, or **drag a dot** for one side. Clicking one and then the other does the same. `Esc` cancels.
+- **Right-click an output** to disconnect it, rename it, or fill the outputs below it in order (asks first).
+- **`Save` / `Load`** keep the whole routing in a JSON file. Loading lists the changes and asks first.
+- `CueL`/`CueR` overrides show only while cue mode is on, as on the 16Rig. They cannot be changed from the app yet.
 
-### 4.7 Tab 5: IMMERSIVE
-- **Master Controls**: Immersive Speaker Level, Mute, Bass Management Mix Level, LFE Cutoff frequency (`Off`, `80–130 Hz`), and **A/V Sync** toggle + delay (`0.0–20.0 ms`).
-- **16 Immersive Channels**: Per-channel custom name, speaker type (`Off`, `Left`, `Right`, `Center`, `LFE`, `Surround`, `Height`, etc.), trim (`-6` to `+6 dB`), delay (`0.0–20.0 ms`), bass management slope (`Off`, `-12`, `-24 dB/Oct`), and crossover frequency (`20–200 Hz`). Channel destination IDs are shown read-only (`240` = none).
+### 4.6 MIDI
+- **Routing**: drag from an input to an output to connect them, and do the same again to disconnect. An output can take several inputs. **Right-click** a name to remove all its cables.
+- DIN clock cannot combine DIN and USB host timing (16Rig manual, section 8.7.2), so the app refuses that.
+- **Monitor**: every MIDI message that reaches the computer through the 16Rig, with time, port, channel and content. It needs `aseqdump` (`alsa-utils`). MIDI routed only inside the 16Rig never reaches the computer, but still lights the jacks above the list.
+- **Settings**: Standalone or Hosted mode, and the DIN clock format.
 
-### 4.8 Tab 6: CLOCK & PRESETS
-- **ALSA UAC2 Clock**: Displays active clock, stream status/rates, and hardware `ClockSrcValidity` per source (`Internal`, `ADAT`, `Word`). Switching clock requires confirmation and verifies device validity via `set_clock_checked` before invoking ALSA.
-- **Presets 1–8 (plus Factory Slot 0)**:
-  - View the active preset and all 8 user preset names.
-  - **Load** (`0` = Factory defaults, `1–8` = user slots) and **Save** (`1–8`, cannot overwrite Factory slot `0`), both with confirmation dialogs.
-  - **Rename** user presets `1–8` (up to 11 printable ASCII characters).
+### 4.7 Immersive
+Speaker level, mute, bass management, LFE cutoff and A/V sync delay, plus name, speaker type, trim, delay and crossover for each of 16 channels. Channel destinations are shown but cannot be changed.
+
+### 4.8 Presets and Settings
+- **Clock**: internal, ADAT or word clock. Switching asks first and is refused when the 16Rig sees no valid signal.
+- **Presets**: load (0 is the factory preset), save (1-8) and rename. Loading and saving ask first.
+- **Tray icon**: a taskbar icon that opens and closes the window with a click. The app keeps running while the window is closed.
 
 ---
 
