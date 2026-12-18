@@ -1,0 +1,10 @@
+[package]
+name = "af16rig-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nusb.workspace = true
+serde.workspace = true
+thiserror.workspace = true

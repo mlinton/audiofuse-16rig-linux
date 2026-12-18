@@ -1,0 +1,13 @@
+[package]
+name = "af16rig-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+af16rig-proto = { path = "../af16rig-proto" }
+af16rig-sys = { path = "../af16rig-sys" }
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,17 @@
+# Rust build outputs
+/target/
+
+# Arturia proprietary binaries, firmware, and extracted assets (NEVER commit)
+*.exe
+*.16rig
+*.bin
+*.pdf
+/extracted/
+
+# Local Python prototypes & scratch notes
+/af16_*.py
+/test_af16_*.py
+/NOTES-claude.md
+/__pycache__/
+*.pyc
+/af16rig-routes.json
